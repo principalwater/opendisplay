@@ -277,7 +277,14 @@ enum SessionDedupe {
         // the direct LAN path is both shorter and self-healing. Without this
         // the two would take the receiver's single connection from each other
         // exactly the way `usb:first` and `usb:<udid>` did in round 4.
-        if servesInstallID(knownInstallID, in: sessions, kinds: [.wifi]) { return false }
+        //
+        // Only a *connected* one counts. A Bonjour session that is redialing —
+        // the receiver asleep, or gone from the LAN with its browse result not
+        // yet expired — reaches nothing, and once held the manual endpoint off
+        // for over an hour while the receiver waited on a cellular network. If
+        // both paths come up, `duplicateSessionIDs` ends the tunnel.
+        if servesInstallID(knownInstallID, in: sessions, kinds: [.wifi],
+                           connectedOnly: true) { return false }
         // The identity-first gate, and the one that closes the launch race:
         // `installIDByUDID` is persisted, so an attached device is recognized
         // as this receiver **before** anything has dialed it, let alone before
@@ -320,8 +327,9 @@ enum SessionDedupe {
     ///   with nothing — the round-6 mistake, in the other direction.
     ///
     /// Re-arming needs no state: `autoConnect()` runs on every browse event and
-    /// every hello, and once the Bonjour session is gone
-    /// `shouldDialManualEndpoint` dials the endpoint again.
+    /// every hello, a Bonjour redial asks again, and once the Bonjour session
+    /// is gone or disconnected `shouldDialManualEndpoint` dials the endpoint
+    /// again.
     static func manualTunnelsCoveredByLAN(_ sessions: [SessionSnapshot],
                                           knownInstallID: String?) -> [String] {
         let lanIsUp = sessions.contains { s in
@@ -344,12 +352,14 @@ enum SessionDedupe {
     /// Matches on the id the session *learned* (`hello`) or, for a Bonjour
     /// session, on its TXT id — browse results routinely arrive before the
     /// hello does, and "wait for the hello" is exactly the window in which two
-    /// sessions get built.
+    /// sessions get built. `connectedOnly` also skips sessions still dialing.
     private static func servesInstallID(_ installID: String,
                                         in sessions: [SessionSnapshot],
-                                        kinds: [SessionSnapshot.Kind]) -> Bool {
+                                        kinds: [SessionSnapshot.Kind],
+                                        connectedOnly: Bool = false) -> Bool {
         sessions.contains { s in
-            guard !s.failed, kinds.contains(s.kind) else { return false }
+            guard !s.failed, kinds.contains(s.kind),
+                  !connectedOnly || s.connected else { return false }
             return s.installID == installID || s.txtID == installID
         }
     }

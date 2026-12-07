@@ -30,9 +30,11 @@ final class SessionDedupeTests: XCTestCase {
     }
 
     private func wifi(_ name: String = "iPad", install: String? = nil,
-                      txt: String? = nil, failed: Bool = false) -> SessionSnapshot {
+                      txt: String? = nil, failed: Bool = false,
+                      connected: Bool = true) -> SessionSnapshot {
         SessionSnapshot(id: "wifi:\(name)", kind: .wifi, failed: failed,
-                        installID: install, txtID: txt, serviceName: name)
+                        installID: install, txtID: txt, serviceName: name,
+                        connected: connected)
     }
 
     private func doomed(_ sessions: [SessionSnapshot],
@@ -515,9 +517,19 @@ final class SessionDedupeTests: XCTestCase {
             installIDByUDID: [:], knownInstallID: receiver))
     }
 
+    func testABonjourWakeRetryAllowsTheManualEndpointBeforeHello() {
+        XCTAssertTrue(shouldDial([wifi(txt: receiver, connected: false)], attached: []))
+    }
+
+    func testABonjourReconnectAllowsTheManualEndpointAfterHello() {
+        XCTAssertTrue(shouldDial([wifi(install: receiver, connected: false)], attached: []))
+    }
+
     func testABonjourSessionThatIsAlreadyRunningIsNotDialedAgain() {
         XCTAssertTrue(toDial([candidate()], sessions: [wifi(install: receiver)]).isEmpty)
         XCTAssertTrue(toDial([candidate()], sessions: [wifi(txt: receiver)]).isEmpty)
+        XCTAssertTrue(toDial([candidate("iPad-2")],
+                             sessions: [wifi(txt: receiver, connected: false)]).isEmpty)
     }
 
     func testAFailedBonjourSessionIsRedialed() {

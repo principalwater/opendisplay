@@ -620,9 +620,7 @@ final class SenderController: ObservableObject {
 
     // MARK: - Connection policy
 
-    private func autoConnect() {
-        guard autoConnectEnabled else { return }
-        dedupeSessions()
+    private func dialManualEndpointIfNeeded() {
         // The -host/-port escape hatch is an explicit choice — dial it like
         // the wired devices (it joins them, not replaces them).
         //
@@ -632,14 +630,21 @@ final class SenderController: ObservableObject {
         // re-dial `usb:first` the instant it saw no session with that id —
         // which turned a one-off collision into a ~2s ping-pong that lasted for
         // as long as the cable was in.
-        if UserDefaults.standard.object(forKey: "host") != nil,
-           !usbDisabled.contains("usb:first"),
-           SessionDedupe.shouldDialManualEndpoint(sessions: sessions.map(snapshot),
-                                                  attachedUDIDs: cableCoveringUDIDs,
-                                                  installIDByUDID: installIDByUDID,
-                                                  knownInstallID: manualEndpointInstallID) {
-            connect(to: .usb(udid: nil))
-        }
+        guard autoConnectEnabled,
+              UserDefaults.standard.object(forKey: "host") != nil,
+              !usbDisabled.contains("usb:first"),
+              SessionDedupe.shouldDialManualEndpoint(sessions: sessions.map(snapshot),
+                                                     attachedUDIDs: cableCoveringUDIDs,
+                                                     installIDByUDID: installIDByUDID,
+                                                     knownInstallID: manualEndpointInstallID)
+        else { return }
+        connect(to: .usb(udid: nil))
+    }
+
+    private func autoConnect() {
+        guard autoConnectEnabled else { return }
+        dedupeSessions()
+        dialManualEndpointIfNeeded()
         for device in usbDevices {
             // Not even a cable upgrade: the dial would reopen the app.
             guard !receiverClosedOnCable.contains(device.udid) else { continue }
@@ -1139,6 +1144,14 @@ final class SenderController: ObservableObject {
             // just come up starts. Either way the answer changed, so ask again
             // rather than waiting for the next browse event.
             self.autoConnect()
+        }
+        sender.onBonjourDialRetry = { [weak self, weak session] in
+            // A Bonjour dial that never connects reports no connection change
+            // and, with its browse result not yet expired, no browse event
+            // either. Without this ask the manual endpoint gate never reopens.
+            guard let self, let session,
+                  self.sessions.contains(where: { $0 === session }) else { return }
+            self.dialManualEndpointIfNeeded()
         }
         sender.onDisplayPreparing = { [weak self, weak session] in
             guard let self, let session,

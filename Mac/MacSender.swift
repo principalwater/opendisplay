@@ -269,6 +269,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// suppressing the LAN dial of the same iPad. `SessionDedupe` now asks, so
     /// somebody has to answer.
     @MainActor var onConnectedChange: ((Bool) -> Void)?
+    /// Fired before every Bonjour redial, so the controller can recheck the
+    /// manual endpoint while the LAN path reaches nothing.
+    @MainActor var onBonjourDialRetry: (() -> Void)?
     @MainActor var onDisplayPreparing: (@MainActor () async -> Void)?
     @MainActor var onDisplayReady: ((UInt32, Bool) -> Void)?
     /// Fired when this sender can actually put audio frames on the wire.
@@ -2506,6 +2509,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         connection = nil
         closeCursorChannel()   // rebuilt from the next hello
         resetSendQueue()
+        if case .tcp(let endpoint) = transport, case .service = endpoint {
+            Task { @MainActor in self.onBonjourDialRetry?() }
+        }
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             // Generation-guarded so a switchTransport (or another reconnect)
             // that landed in this 1s window supersedes this dial instead of

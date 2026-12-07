@@ -127,6 +127,13 @@ timeout stays in charge afterwards. There is no `caffeinate` process and no recu
 timer. Remote disconnects the panel as before; Extend and Mirror leave it on, under
 the sleep rules above.
 
+### Manual endpoint fallback during Bonjour reconnect
+
+When a Bonjour dial fails, the sender checks the configured manual endpoint
+while Bonjour keeps retrying. A receiver that leaves the LAN while asleep can
+reconnect through the manual endpoint. A connected Bonjour session still takes
+precedence for the same receiver.
+
 ### Receiver 1.23.0: manual connection by default
 
 The iPad receiver waits for **Connect** beside the host picker on a cold launch.
