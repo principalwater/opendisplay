@@ -93,6 +93,13 @@ final class VirtualDisplay {
     /// wrapper from a corpse without reaching for CoreGraphics.
     var isLive: Bool { !released && display != nil }
 
+    /// macOS 26.1 can reject a large pixel reservation with a declared area
+    /// below about 160 cm². macOS 27 ignores widths below about 166 mm, which
+    /// can make a portrait display start in 1x and need a separate HiDPI switch.
+    static func physicalSizeInMillimeters(pointsWide: Int, pointsHigh: Int) -> CGSize {
+        pointsWide >= pointsHigh ? CGSize(width: 208, height: 96) : CGSize(width: 175, height: 380)
+    }
+
     /// Must be called on the main thread. `serialNum` must be unique per
     /// concurrent display AND stable per device — macOS keys saved display
     /// arrangement on vendor/product/serial, so a stable serial means each
@@ -101,7 +108,7 @@ final class VirtualDisplay {
     /// the caller's remembered spot is restored and later drags are reported
     /// back (`.remembered`), or the display is held at the desktop origin so it
     /// is the Mac's main display (`.pinnedToMain`). See `manageOrigin`.
-    init?(name: String, pointsWide: Int, pointsHigh: Int, sizeInMillimeters: CGSize,
+    init?(name: String, pointsWide: Int, pointsHigh: Int,
           targetFPS: Double = 60,
           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
           originPolicy: OriginPolicy = .remembered(restore: nil, onChange: nil)) {
@@ -142,7 +149,8 @@ final class VirtualDisplay {
         descriptor.name = name
         descriptor.maxPixelsWide = UInt32(maxPointsPerAxis * 2)
         descriptor.maxPixelsHigh = UInt32(maxPointsPerAxis * 2)
-        descriptor.sizeInMillimeters = sizeInMillimeters
+        descriptor.sizeInMillimeters = Self.physicalSizeInMillimeters(pointsWide: pointsWide,
+                                                                     pointsHigh: pointsHigh)
         descriptor.productID = productID   // base 0x4F53 "OS"; moves with the
                                            // serial when an identity is
                                            // abandoned (see MacSender)

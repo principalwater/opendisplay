@@ -541,6 +541,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var upgradeProbes: [NWConnection] = []
     private var probeRoundGeneration = 0
     private var lastLoggedCandidates: [String] = []
+    private var probeOutcomes: [String] = []
+    private var lastLoggedProbeOutcomes: [String] = []
     private var peerAddrs: [String] = []
     // The Mac-to-Mac USB link takes ~25-30s to negotiate, and either side
     // can finish last. Peer-side lateness arrives as a re-hello; this
@@ -949,10 +951,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // = native pixels / 2 (rounded down to even for the encoder).
         let pointsWide = (info.pixelsWide / 2) & ~1
         let pointsHigh = (info.pixelsHigh / 2) & ~1
-        // Rough physical size so macOS picks a sane default UI scale.
-        let mm = info.pixelsWide >= info.pixelsHigh
-            ? CGSize(width: 147, height: 68)
-            : CGSize(width: 68, height: 147)
 
         // USB sessions can start before lockdown resolves the device name —
         // fall back to the kind from the hello rather than the generic label.
@@ -1028,7 +1026,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     // either keying.
                     return VirtualDisplay(name: displayName,
                                           pointsWide: pointsWide, pointsHigh: pointsHigh,
-                                          sizeInMillimeters: mm,
                                           targetFPS: Double(self.frameRate.rawValue),
                                           serialNum: serial &+ totalOffset,
                                           productID: 0x4F53 &+ totalOffset,
@@ -1330,8 +1327,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             invalidateCapturePipeline(discardingLastFrame: true)
             if let stream { try? await stream.stopCapture() }
             stream = nil
-            if let encoder { VTCompressionSessionInvalidate(encoder) }
-            encoder = nil
+            invalidateEncoder()
             needsKeyframe = true
             do {
                 if mode == .mirror {
@@ -1574,6 +1570,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             try setupEncoder(selected)
         }
         let chosen = selected
+        let ownEncoder = encoder
         let pixelsWide = chosen.encodedSize.width
         let pixelsHigh = chosen.encodedSize.height
         let targetFPS = chosen.framesPerSecond
@@ -1591,28 +1588,30 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                              fps: captureFps, wantsAudio: wantsAudio)
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        if wantsAudio {
-            // A failure here must not cost the user their display: log it and
-            // stream video alone.
-            do {
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-                // `async`, not `sync`: this runs before `startCapture()`, so on
-                // a serial queue the encoder is in place before the first
-                // sample can arrive, and nothing here ever waits on a queue
-                // that is itself about to touch the pipeline lock.
-                audioQueue.async { [weak self] in self?.audioEncoder = AudioEncoder() }
-            } catch {
-                Log.info("audio: stream output unavailable (\(error)) — video only")
-            }
-        } else {
-            audioQueue.async { [weak self] in self?.audioEncoder = nil }
-        }
-        self.stream = stream
         do {
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if wantsAudio {
+                // A failure here must not cost the user their display: log it and
+                // stream video alone.
+                do {
+                    try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+                    // `async`, not `sync`: this runs before `startCapture()`, so on
+                    // a serial queue the encoder is in place before the first
+                    // sample can arrive, and nothing here ever waits on a queue
+                    // that is itself about to touch the pipeline lock.
+                    audioQueue.async { [weak self] in self?.audioEncoder = AudioEncoder() }
+                } catch {
+                    Log.info("audio: stream output unavailable (\(error)) — video only")
+                }
+            } else {
+                audioQueue.async { [weak self] in self?.audioEncoder = nil }
+            }
+            self.stream = stream
             try await stream.startCapture()
         } catch {
             if self.stream === stream { self.stream = nil }
+            // A failed start should release its encoder unless another start replaced it.
+            if let ownEncoder, encoder === ownEncoder { invalidateEncoder() }
             throw error
         }
         captureDisplayID = display.displayID
@@ -1691,8 +1690,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.closeCursorChannel()
             self?.stopUpgradeProbing()
         }
-        if let encoder { VTCompressionSessionInvalidate(encoder) }
-        encoder = nil
+        invalidateEncoder()
         cancelDropReplayTimer()
         queue.async { [weak self] in
             self?.dialTask?.cancel()
@@ -2087,6 +2085,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             currentPathUsesWiFi = path.usesInterfaceType(.wifi)
             let names = path.availableInterfaces.map(\.name).joined(separator: ",")
             Log.info("connection path to \(endpointName): \(names) wired=\(wired) direct=\(currentPathDirectLink)")
+            if case .tcp = transport, case .service = conn.endpoint, path.usesInterfaceType(.loopback) {
+                Log.info("Bonjour dial reached loopback. If the receiver runs on another device, "
+                    + "check whether a proxy is intercepting local network traffic")
+            }
             Task { @MainActor in self.onTransportPath?(wired) }
         }
         // -forceUpgradeProbe YES: dev knob — loopback runs never look like
@@ -2105,6 +2107,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// advertised addresses, or on the USB transport, it never fires a dial.
     private func startUpgradeProbing() {
         lastLoggedCandidates = []
+        lastLoggedProbeOutcomes = []
         upgradeTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 2.0, repeating: 10.0)
@@ -2184,12 +2187,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         probeRoundGeneration += 1
         let round = probeRoundGeneration
+        probeOutcomes = []
 
         for host in candidates.prefix(16) {
             let tcp = NWProtocolTCP.Options()
             tcp.noDelay = true
             let params = NWParameters(tls: nil, tcp: tcp)
             params.prohibitedInterfaceTypes = [.wifi, .cellular]
+            params.preferNoProxies = true
             let probe = NWConnection(host: host, port: 9000, using: params)
             upgradeProbes.append(probe)
             probe.stateUpdateHandler = { [weak self] state in
@@ -2199,10 +2204,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     if let path = probe.currentPath, !path.usesInterfaceType(.wifi) {
                         self.migrate(to: probe)
                     } else {
+                        self.probeOutcomes.append("ready without a confirmed cable path")
                         self.upgradeProbes.removeAll { $0 === probe }
                         probe.cancel()
                     }
                 case .failed, .waiting:
+                    let via = probe.currentPath?.availableInterfaces.first?.name ?? "-"
+                    self.probeOutcomes.append("\(state) via \(via)")
                     self.upgradeProbes.removeAll { $0 === probe }
                     probe.cancel()
                 default: break
@@ -2215,8 +2223,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // not cancel the new round's probes mid-dial.
         queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             guard let self, self.probeRoundGeneration == round else { return }
+            for _ in self.upgradeProbes { self.probeOutcomes.append("no answer in 3s") }
             self.upgradeProbes.forEach { $0.cancel() }
             self.upgradeProbes.removeAll()
+            let outcomes = self.probeOutcomes.sorted()
+            if !outcomes.isEmpty, outcomes != self.lastLoggedProbeOutcomes {
+                self.lastLoggedProbeOutcomes = outcomes
+                Log.info("no cable path answered: " + outcomes.joined(separator: "; "))
+            }
         }
     }
 
@@ -2298,6 +2312,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // pre-dial was tried and only ever hung until its timeout, adding 2s
         // to every connect. becomeReady reports which path won.
         let params = NWParameters(tls: nil, tcp: options)
+        // A system proxy may send a local receiver dial to loopback instead.
+        params.preferNoProxies = true
         let conn = NWConnection(to: endpoint, using: params)
         connection = conn
         let isService: Bool
@@ -2437,6 +2453,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                         hint = "Waiting for a USB device — plug in the iPhone or iPad…"
                     case AOA.Failure.noDevice:
                         hint = "Waiting for the Android device — plug it in…"
+                    case AOA.Failure.busy:
+                        hint = AOA.Failure.busy.localizedDescription
                     case AOA.Failure.notAccessory:
                         // A locked device refuses accessory mode until unlocked.
                         hint = self.awaitingWake
@@ -2944,8 +2962,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func rebuildEncoderForNewCaptureSize(_ size: (wide: Int, high: Int)) {
         guard size.wide > 0, size.high > 0 else { return }
         let was = encoderSize
-        if let encoder { VTCompressionSessionInvalidate(encoder) }
-        encoder = nil
         // The running operating point at the size the capture now delivers;
         // codec and rate do not change mid-stream (see `resized(to:)`).
         let newSize = PixelSize(width: size.wide, height: size.high)
@@ -3616,7 +3632,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         )
     }
 
+    /// VideoToolbox keeps the session buffers alive until explicit invalidation (#474).
+    private func invalidateEncoder() {
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        encoder = nil
+    }
+
     private func setupEncoder(_ configuration: VideoStreamConfiguration) throws {
+        // Capture re-attach and display renumbering can replace a live encoder.
+        invalidateEncoder()
         #if DEBUG
         if configuration.codec == VideoStreamConfiguration.hevcCodec,
            UserDefaults.standard.bool(forKey: "failHEVCSession") {   // late-fallback test knob

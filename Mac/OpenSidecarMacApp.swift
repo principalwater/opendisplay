@@ -378,6 +378,12 @@ final class SenderController: ObservableObject {
     var running: Bool { !sessions.isEmpty }
 
     private var browser: NWBrowser?
+    /// macOS reports a denied Local Network grant through the browser's error.
+    @Published private(set) var localNetworkDenied = false
+    private var browserRestart: Task<Void, Never>?
+    private var browserRestartDelay = Duration.seconds(2)
+    private var lastLoggedBrowserState = ""
+    private var lastLoggedReceiverCount: Int?
     private var usbWatcher: UsbmuxDeviceWatcher?
     private var accessoryWatcher: AccessoryDeviceWatcher?
     // Every cabled device: usbmuxd's iPhones and iPads plus Android devices
@@ -544,10 +550,21 @@ final class SenderController: ObservableObject {
     private func startBrowsing() {
         // TXT records carry the receiver's install id (new receivers).
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_opensidecar._tcp", domain: nil), using: .tcp)
-        browser.browseResultsChangedHandler = { [weak self] results, changes in
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, let browser, self.browser === browser else { return }
+                self.browserStateChanged(state)
+            }
+        }
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, changes in
+            DispatchQueue.main.async {
+                guard let self, let browser, self.browser === browser else { return }
                 self.discovered = Array(results)
+                if results.count != self.lastLoggedReceiverCount {
+                    self.lastLoggedReceiverCount = results.count
+                    Log.info(results.isEmpty ? "WiFi discovery: no receivers found"
+                             : "WiFi discovery: found \(results.count) receiver(s)")
+                }
                 for change in changes {
                     if case .added(let result) = change,
                        let session = self.session(for: ConnectionTarget.wifi(result).sessionID) {
@@ -559,8 +576,50 @@ final class SenderController: ObservableObject {
                 self.connectNewlyCabled()
             }
         }
-        browser.start(queue: .main)
         self.browser = browser
+        browser.start(queue: .main)
+    }
+
+    private func browserStateChanged(_ state: NWBrowser.State) {
+        let line: String
+        switch state {
+        case .ready:
+            localNetworkDenied = false
+            browserRestartDelay = .seconds(2)
+            line = "WiFi discovery: browsing for receivers"
+        case .waiting(let error):
+            localNetworkDenied = Self.isPolicyDenied(error)
+            line = localNetworkDenied
+                ? "WiFi discovery: blocked, Local Network access is off for this app"
+                    + " (System Settings > Privacy & Security > Local Network)"
+                : "WiFi discovery: waiting (\(error))"
+        case .failed(let error):
+            localNetworkDenied = Self.isPolicyDenied(error)
+            let delay = browserRestartDelay
+            browserRestartDelay = min(delay * 2, .seconds(60))
+            let failedBrowser = browser
+            browser = nil
+            failedBrowser?.cancel()
+            browserRestart?.cancel()
+            // A failed browser is terminal, so wait before creating another.
+            browserRestart = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled else { return }
+                self.browserRestart = nil
+                self.startBrowsing()
+            }
+            line = "WiFi discovery: failed (\(error)), restarting in \(delay.components.seconds)s"
+        default:
+            return
+        }
+        guard line != lastLoggedBrowserState else { return }
+        lastLoggedBrowserState = line
+        Log.info(line)
+    }
+
+    private static func isPolicyDenied(_ error: NWError) -> Bool {
+        if case .dns(let code) = error { return code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) }
+        return false
     }
 
     // MARK: - Physical-device identity
@@ -1780,12 +1839,14 @@ struct ContentView: View {
                         request: { permissions.requestAccessibility() }
                     )
                     // macOS offers no API to query Local Network access, so
-                    // infer from discovery results and let the user check.
+                    // infer from discovery results and the browser's policy error.
                     permissionRow(
                         "Local Network",
-                        granted: !controller.discovered.isEmpty,
-                        uncertain: controller.discovered.isEmpty,
-                        help: "Required for WiFi mode. If no device appears in the Devices list, allow OpenDisplay under Privacy & Security → Local Network on this Mac AND on the device — and keep the OpenDisplay app open there.",
+                        granted: !controller.localNetworkDenied && !controller.discovered.isEmpty,
+                        uncertain: controller.discovered.isEmpty && !controller.localNetworkDenied,
+                        help: controller.localNetworkDenied
+                            ? "WiFi mode finds no devices until this app is allowed under Privacy & Security → Local Network on this Mac."
+                            : "Required for WiFi mode. If no device appears in the Devices list, allow OpenDisplay under Privacy & Security → Local Network on this Mac AND on the device — and keep the OpenDisplay app open there.",
                         anchor: "Privacy_LocalNetwork"
                     )
                 }

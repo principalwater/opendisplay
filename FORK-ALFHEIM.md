@@ -1,12 +1,11 @@
 # OpenDisplay Alfheim fork
 
 This branch contains the source used by a Mac sender and an iPad receiver in a
-personal remote-desktop setup. It is based on upstream OpenDisplay v1.30.0,
-less the upstream changes listed under the integration below, and keeps the
-upstream GPL-3.0 license and attribution. Signed macOS packages are
-published separately in GitHub Releases, but a release may lag this branch;
-build the branch for the latest fixes. Host-specific configuration,
-credentials, and development logs are not included in this branch.
+personal remote-desktop setup. It integrates upstream OpenDisplay v1.31.1
+with the exclusions listed below and keeps the upstream GPL-3.0 license and
+attribution. Signed macOS packages are published separately in GitHub Releases
+and may lag this branch. Build the branch for the latest fixes. The source
+excludes host-specific configuration, credentials, and development logs.
 
 ## Added behavior
 
@@ -50,6 +49,26 @@ fields it does not use. `PROTOCOL.md` keeps upstream's 6.6 (power) and 6.7
 
 A 1.23.0 receiver offers only H.264 and still works with this sender; a
 receiver from this branch also works with a 1.23.0 sender.
+
+### Upstream v1.31.1 integration
+
+- Receiver TCP dials and cable probes bypass the system proxy (#483). The
+  manual endpoint still dials while Bonjour is only redialing. Cable probe
+  diagnostics (#422) and WiFi discovery permission and restart handling (#465)
+  are included. Android accessory discovery retries while adb holds the
+  device (#466).
+- Capture recovery invalidates the old compression session before replacing
+  it and releases the session after a failed capture start (#522). The fork
+  keeps its encoder in `MacSender` to preserve codec selection, keyframe
+  throttling and queue eviction, and receiver-driven recovery. The
+  `VideoEncoder` refactor and its tests (#527) are omitted.
+- The native virtual display uses the corrected physical dimensions for
+  macOS 26.1 and portrait HiDPI (#480, #500). Native pixel sizing and rotation
+  still use the fork's path. The receiver-driven `VirtualCanvasSizing` path
+  and the other exclusions from v1.30.0 stay out.
+
+Upstream's Linux, web, documentation, CI and release changes are included.
+There are no wire protocol changes in this integration.
 
 ### Extend and Mirror display fixes
 
