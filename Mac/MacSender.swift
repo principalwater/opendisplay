@@ -2048,10 +2048,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.audioEncoder?.reset()
             self?.loggedAudioUnsupportedPeer = false
         }
-        everConnected = true
-        awaitingWake = false
-        consecutiveRefusals = 0
-        disconnectedSince = nil
+        // `everConnected` / `disconnectedSince` / `consecutiveRefusals` clear only on
+        // receiver handshake (`hello` / `admitted`), never on a local FakeIP proxy SYN-ACK.
         needsKeyframe = true   // new peer needs SPS/PPS + IDR
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
@@ -2516,6 +2514,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         connectionReady = false
+        helloSeenOnConnection = false
+        admissionGranted = false
         // Whatever this session rode is gone; deciding to redial means it is
         // an ordinary reconnecting session now. A stale direct-link flag here
         // would let the first dial hiccup end the session via linkDied.
@@ -2587,7 +2587,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // changes state — a dial stuck in .preparing (withdrawn Bonjour
             // service) would keep a dead session's display up forever.
             // Enforce it from here too, where the clock always ticks.
-            if !self.connectionReady, self.everConnected,
+            if (!self.connectionReady || !self.helloSeenOnConnection
+                || (self.admissionRequired && !self.admissionGranted)),
+               self.everConnected,
                let since = self.disconnectedSince,
                Date().timeIntervalSince(since) > self.disconnectGraceSeconds {
                 self.reportGone("device gone for >\(Int(self.disconnectGraceSeconds))s — ending session")
@@ -2676,6 +2678,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         case .tcp: break
         }
         var wired = false
+        var usesTunnel = false
         var host = ""
         if let path = connection?.currentPath {
             // `.wiredEthernet` specifically, and NOT the "not WiFi, not
@@ -2683,17 +2686,20 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // uses: Tailscale's `utun4` passes that one, and a session over a
             // DERP relay would be classified as a local cable.
             wired = path.usesInterfaceType(.wiredEthernet)
+            usesTunnel = path.availableInterfaces.contains { $0.name.hasPrefix("utun") }
+                && !wired && !path.usesInterfaceType(.wifi)
             if case .hostPort(let endpointHost, _)? = path.remoteEndpoint {
                 host = "\(endpointHost)"
             }
         }
         // `remoteEndpoint` is the RESOLVED address — the operator dials
         // a MagicDNS hostname, which says nothing, and `currentPath`
-        // answers a 100.64.0.0/10 address, which identifies the tailnet path.
+        // answers a 100.64.0.0/10 or FakeIP 198.18.0.0/15 address, which identifies the tailnet path.
         // `endpointName` is the fallback for a path that has not resolved yet,
         // and is where a MagicDNS `….ts.net` name would show up.
         if host.isEmpty { host = endpointName }
-        return (false, currentPathDirectLink, wired, TailnetAddress.isTailnet(host))
+        return (false, currentPathDirectLink, wired,
+                TailnetAddress.isTailnet(host) || (!currentPathDirectLink && usesTunnel))
     }
 
     /// Settle the class once the receiver has measured a round trip. One
@@ -3285,6 +3291,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func markPeerAlive() {
+        everConnected = true
+        awaitingWake = false
+        consecutiveRefusals = 0
+        disconnectedSince = nil
+    }
+
     private func handleControl(_ payload: Data) {
         lastReceived = Date()
         guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
@@ -3300,6 +3313,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         switch type {
         case WireMessage.admitted:
             admissionGranted = true
+            markPeerAlive()
             needsKeyframe = true
             if let port = lastHello?.cursorPort { openCursorChannel(port: port) }
             admissionContinuation?.resume()
@@ -3312,6 +3326,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 sendJSONFrame("{\"type\":\"pong\",\"t\":\(t),\"mt\":\(mt)}")
             }
         case "stats":
+            if helloSeenOnConnection && (!admissionRequired || admissionGranted) {
+                disconnectedSince = nil
+            }
             handleReceiverStats(obj, via: .tcp)
         case "cursorAck":
             // The receiver saw our first datagram: the side channel delivers,
@@ -3331,6 +3348,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let conn = connection { refreshDirectLinkClassification(for: conn) }
                 Task { @MainActor in self.onHello?(info) }
                 if !info.requiresAdmission || admissionGranted {
+                    markPeerAlive()
                     if let port = info.cursorPort {
                         openCursorChannel(port: port)
                     } else {

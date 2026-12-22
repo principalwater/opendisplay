@@ -58,7 +58,7 @@ enum InputSourceSwitcher {
     /// `islGetInputSourceListWithAdditions` calls `dispatch_assert_queue(main)`
     /// when it has to rebuild the cached list, and a call from any other queue
     /// dies right there with `EXC_BREAKPOINT` — which is what killed the sender
-    /// on alfheim-home three times (2026-09-18 11:53, 2026-09-18 15:30,
+    /// on freljord-studio (formerly alfheim-home) three times (2026-09-18 11:53, 2026-09-18 15:30,
     /// 2026-09-22 13:48), always on the `sender.video` queue, always at the
     /// `TISCreateInputSourceList` line below. The watchdog then restarted the
     /// app, the session came back on a brand-new virtual display, and the iPad

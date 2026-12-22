@@ -160,8 +160,9 @@ enum TailnetAddress {
             guard let value = Int(part), value >= 0, value <= 255 else { return false }
             octets.append(value)
         }
-        // 100.64.0.0/10 — the first octet is 100 and the second is 64…127.
-        return octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
+        // 100.64.0.0/10 (Tailscale CGNAT) and 198.18.0.0/15 (RFC 2544 FakeIP used by Macray).
+        return (octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127)
+            || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
     }
 }
 
@@ -764,6 +765,9 @@ struct AdaptiveQualityController {
     private var stableSince: TimeInterval?
     private var lastSignal: CongestionSignal?
     private var startupProbing = false
+    private var hasReceivedReport = false
+    private var lastFreshReceiverStalls = 0
+    private var lastFreshReceiverRttMs = 0.0
 
     var level: QualityLevel { plan.levels[min(levelIndex, plan.levels.count - 1)] }
     var estimateBps: Int { Int(estimator.estimateBps.rounded()) }
@@ -807,12 +811,25 @@ struct AdaptiveQualityController {
     mutating func reclassify(as newClass: PathClass, remembered: OperatingPoint?,
                              knownTailnetEndpoint: Bool) -> Bool {
         guard newClass != pathClass else { return false }
+        let previousClass = pathClass
         pathClass = newClass
         self.knownTailnetEndpoint = knownTailnetEndpoint
-        guard !hasDecided else { return false }
-        let remembered = newClass == .lan || knownTailnetEndpoint ? remembered : nil
         let previousTarget = targetBps
         let previousLevel = levelIndex
+        if hasDecided {
+            // Even after an early backlog cut, clamp an optimistic LAN start when
+            // the path settles as a routed/tailnet link (e.g. FakeIP/DERP).
+            guard previousClass == .lan, newClass != .lan else { return false }
+            let cap = (knownTailnetEndpoint ? remembered : nil).map {
+                Self.startTarget($0.targetKbps * 1000, knownTailnetEndpoint: true, plan: plan)
+            } ?? Self.startTarget(plan.configuredBitrateBps, knownTailnetEndpoint: true, plan: plan)
+            guard targetBps > cap else { return false }
+            targetBps = cap
+            levelIndex = max(levelIndex, plan.viableIndex(targetBps: targetBps))
+            startupProbing = false
+            return targetBps != previousTarget || levelIndex != previousLevel
+        }
+        let remembered = newClass == .lan || knownTailnetEndpoint ? remembered : nil
         if let remembered {
             let requestedBps = remembered.targetKbps * 1000
             targetBps = Self.startTarget(requestedBps,
@@ -870,7 +887,12 @@ struct AdaptiveQualityController {
     /// changes; the caller logs it and applies it.
     mutating func ingest(_ sample: LinkSample, at now: TimeInterval) -> Change? {
         estimator.ingest(sample)
-        if sample.receiverIsFresh { baseline.observe(e2eP50Ms: sample.receiverE2eP50Ms) }
+        if sample.receiverIsFresh {
+            baseline.observe(e2eP50Ms: sample.receiverE2eP50Ms)
+            hasReceivedReport = true
+            lastFreshReceiverStalls = sample.receiverStalls
+            lastFreshReceiverRttMs = sample.receiverRttMs
+        }
 
         let verdict = LinkHealth.verdict(sample, baseline: baseline)
         switch verdict {
@@ -887,6 +909,17 @@ struct AdaptiveQualityController {
             if startupProbing && (sample.framesEncoded == 0 || sample.bytesDelivered == 0) {
                 cleanSince = nil
                 return nil
+            }
+            if pathClass != .lan || knownTailnetEndpoint {
+                // Local proxy/FakeIP buffers report write95=0ms even when the far
+                // end is stalled: refuse blind ramps on stale reports, stalls, or high RTT.
+                if lastFreshReceiverStalls > 0 || lastFreshReceiverRttMs > 80.0 {
+                    cleanSince = nil
+                    return nil
+                }
+                if hasReceivedReport && !sample.receiverIsFresh && sample.receiverAgeSeconds > 3.0 {
+                    return nil
+                }
             }
             let since = cleanSince ?? now
             cleanSince = since
@@ -1063,6 +1096,9 @@ struct AdaptiveQualityController {
         penaltyUntil = nil
         stableSince = now
         hasDecided = false
+        hasReceivedReport = false
+        lastFreshReceiverStalls = 0
+        lastFreshReceiverRttMs = 0
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────

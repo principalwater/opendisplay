@@ -985,4 +985,83 @@ final class AdaptiveQualityTests: XCTestCase {
         XCTAssertLessThanOrEqual(controller.targetBps, 1_600_000)
         XCTAssertGreaterThan(controller.targetBps, 1_000_000)
     }
+
+    func testTailnetAddressRecognizesFakeIPRange() {
+        XCTAssertTrue(TailnetAddress.isTailnet("198.18.128.2"))
+        XCTAssertTrue(TailnetAddress.isTailnet("198.19.255.1"))
+        XCTAssertTrue(TailnetAddress.isTailnet("100.64.0.9"))
+        XCTAssertFalse(TailnetAddress.isTailnet("192.168.3.1"))
+        XCTAssertFalse(TailnetAddress.isTailnet("198.20.0.1"))
+    }
+
+    func testLateReclassificationFromLANToTailnetClampsBitrateAfterDecision() {
+        let plan = AdaptivePlan(configuredBitrateBps: 28_800_000,
+                                configuredFps: 120,
+                                configuredScale: .best,
+                                baseWide: 2388,
+                                baseHigh: 1668,
+                                floorBps: 800_000,
+                                maxLever: .frameRate)
+        var controller = AdaptiveQualityController(plan: plan, pathClass: .lan,
+                                                   knownTailnetEndpoint: false,
+                                                   start: nil, now: 0)
+        controller.noteApplied(at: 1) // marks hasDecided = true
+        let moved = controller.reclassify(as: .tailnetHighRTT, remembered: nil,
+                                          knownTailnetEndpoint: true)
+        XCTAssertTrue(moved)
+        XCTAssertLessThanOrEqual(controller.targetBps, AdaptiveQualityController.tailnetStartupBps)
+    }
+
+    func testTailnetAIMDBlocksIncreaseOnStaleReportStallsOrHighRTT() {
+        let plan = AdaptivePlan(configuredBitrateBps: 28_800_000,
+                                configuredFps: 120,
+                                configuredScale: .best,
+                                baseWide: 2388,
+                                baseHigh: 1668,
+                                floorBps: 800_000,
+                                maxLever: .frameRate)
+        var controller = AdaptiveQualityController(plan: plan, pathClass: .tailnetHighRTT,
+                                                   knownTailnetEndpoint: true,
+                                                   start: OperatingPoint(targetKbps: 3_000, levelIndex: 1),
+                                                   now: 0)
+        // Fresh report with stalls and high RTT blocks ramp-up even after 20s of local clean writes.
+        _ = controller.ingest(LinkSample(sendQueueDepth: 0, writeCompletionP95Ms: 0,
+                                         framesEncoded: 30, bytesDelivered: 200_000,
+                                         receiverIsFresh: true, receiverAgeSeconds: 0,
+                                         receiverGoodputMbps: 3.0, receiverE2eP50Ms: 50,
+                                         receiverE2eP95Ms: 80, receiverStalls: 2,
+                                         receiverRttMs: 120), at: 1)
+        for i in 2...45 {
+            let ch = controller.ingest(LinkSample(sendQueueDepth: 0, writeCompletionP95Ms: 0,
+                                                  framesEncoded: 30, bytesDelivered: 200_000,
+                                                  receiverIsFresh: false,
+                                                  receiverAgeSeconds: Double(i - 1)),
+                                       at: Double(i))
+            XCTAssertNil(ch)
+        }
+        // Clean fresh report clears stall/RTT block, then stale >3s report pauses increase.
+        _ = controller.ingest(LinkSample(sendQueueDepth: 0, writeCompletionP95Ms: 0,
+                                         framesEncoded: 30, bytesDelivered: 200_000,
+                                         receiverIsFresh: true, receiverAgeSeconds: 0,
+                                         receiverGoodputMbps: 3.0, receiverE2eP50Ms: 40,
+                                         receiverE2eP95Ms: 60, receiverStalls: 0,
+                                         receiverRttMs: 45), at: 46)
+        let staleAfterHold = controller.ingest(LinkSample(sendQueueDepth: 0, writeCompletionP95Ms: 0,
+                                                          framesEncoded: 30, bytesDelivered: 200_000,
+                                                          receiverIsFresh: false,
+                                                          receiverAgeSeconds: 5.0),
+                                               at: 65)
+        XCTAssertNil(staleAfterHold)
+        let freshAfterHold = controller.ingest(LinkSample(sendQueueDepth: 0, writeCompletionP95Ms: 0,
+                                                          framesEncoded: 30, bytesDelivered: 200_000,
+                                                          receiverIsFresh: true,
+                                                          receiverAgeSeconds: 0.0,
+                                                          receiverGoodputMbps: 3.0,
+                                                          receiverE2eP50Ms: 40,
+                                                          receiverE2eP95Ms: 60,
+                                                          receiverStalls: 0,
+                                                          receiverRttMs: 45),
+                                               at: 66)
+        XCTAssertNotNil(freshAfterHold)
+    }
 }

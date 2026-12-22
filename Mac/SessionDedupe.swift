@@ -308,7 +308,7 @@ enum SessionDedupe {
     /// always "tunnel first, Bonjour second". The tunnel then sits in its
     /// redial loop for as long as the app runs.
     ///
-    /// On alfheim-home that is the whole of the idle log: a dial to the iPad's
+    /// On freljord-studio (formerly alfheim-home) that is the whole of the idle log: a dial to the iPad's
     /// tailnet name stays in `.preparing` while the iPad is on the LAN with
     /// Tailscale idle, so every 5 s deadline fires, logs, and redials, forever.
     /// It is also a session row that never delivers anything, which is the
