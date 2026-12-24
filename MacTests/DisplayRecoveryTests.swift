@@ -88,4 +88,76 @@ final class DisplayRecoveryTests: XCTestCase {
       XCTAssertThrowsError(try rejected.validate())
     }
   }
+
+  func testFallbackPolicyHeadlessRemoteAndSleepReconnectCycle() {
+    XCTAssertTrue(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: false,
+      preparing: false, hasActiveSessionDisplay: false, suspendFallback: false, stopping: false),
+      "Headless idle Mac needs a recovery desktop")
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: false,
+      preparing: true, hasActiveSessionDisplay: false, suspendFallback: false, stopping: false),
+      "Release fallback before a headless session creates its display")
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: true, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: false,
+      preparing: true, hasActiveSessionDisplay: true, suspendFallback: false, stopping: false),
+      "Headless remote session must not hold a second ghost display")
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: false,
+      preparing: false, hasActiveSessionDisplay: true, suspendFallback: false, stopping: false),
+      "Wait until the previous virtual display leaves online list before recreating fallback")
+    XCTAssertTrue(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: false,
+      preparing: false, hasActiveSessionDisplay: false, suspendFallback: false, stopping: false),
+      "Recreate fallback on the lowest unit once session display is offline")
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: false,
+      preparing: false, hasActiveSessionDisplay: false, suspendFallback: true, stopping: false),
+      "Explicit suspendFallback drops fallback for renumbering")
+  }
+
+  func testFallbackPolicyHeadedRemotePreservesPhysicalSafety() {
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: true, hasPhysicalTargets: true, hasDisabledPhysical: false,
+      preparing: false, hasActiveSessionDisplay: false, suspendFallback: false, stopping: false))
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: true, hasPhysicalTargets: true, hasDisabledPhysical: false,
+      preparing: true, hasActiveSessionDisplay: false, suspendFallback: false, stopping: false))
+    XCTAssertTrue(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: true, headed: true, hasPhysicalTargets: true, hasDisabledPhysical: false,
+      preparing: true, hasActiveSessionDisplay: true, suspendFallback: false, stopping: false))
+    XCTAssertTrue(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: true, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: true,
+      preparing: true, hasActiveSessionDisplay: false, suspendFallback: false, stopping: false),
+      "Hold fallback while physical panels remain disabled during a capture gap")
+    XCTAssertTrue(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: false, hasPhysicalTargets: false, hasDisabledPhysical: true,
+      preparing: false, hasActiveSessionDisplay: false, suspendFallback: false, stopping: true),
+      "Keep fallback during shutdown until physical panels return")
+    XCTAssertFalse(DisplayFallbackPolicy.shouldHoldFallback(
+      remote: false, headed: true, hasPhysicalTargets: true, hasDisabledPhysical: false,
+      preparing: false, hasActiveSessionDisplay: false, suspendFallback: false, stopping: true))
+  }
+
+  func testDisplayIntentSuspendFallbackCodableCompatibility() throws {
+    let encoded = try JSONEncoder().encode(DisplayIntent(sequence: 7, preparing: true,
+      suspendFallback: true))
+    let decoded = try JSONDecoder().decode(DisplayIntent.self, from: encoded)
+    XCTAssertTrue(decoded.suspendFallback)
+    XCTAssertEqual(decoded.sequence, 7)
+
+    let legacy = Data(#"{"sequence":3,"preparing":false,"captures":[],"remotes":[],"shutdown":false}"#.utf8)
+    let fromLegacy = try JSONDecoder().decode(DisplayIntent.self, from: legacy)
+    XCTAssertFalse(fromLegacy.suspendFallback)
+    XCTAssertEqual(fromLegacy.sequence, 3)
+  }
+
+  func testSystemVirtualPlaceholderDetection() {
+    XCTAssertTrue(NativeDisplayBackend.isSystemVirtualPlaceholder(
+      vendor: 0x756e_6b6e, model: 0x7669_7274))
+    XCTAssertFalse(NativeDisplayBackend.isSystemVirtualPlaceholder(
+      vendor: 0x5043, model: 0x4f53))
+    XCTAssertFalse(NativeDisplayBackend.isSystemVirtualPlaceholder(
+      vendor: 0x5043, model: 0x4f54))
+  }
 }

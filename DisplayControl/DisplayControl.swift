@@ -7,7 +7,28 @@ struct DisplayIntent: Codable, Equatable {
   var preparing = false
   var captures: [UInt32] = []
   var remotes: [UInt32] = []
+  var suspendFallback = false
   var shutdown = false
+
+  init(sequence: UInt64 = 0, preparing: Bool = false, captures: [UInt32] = [],
+    remotes: [UInt32] = [], suspendFallback: Bool = false, shutdown: Bool = false) {
+    self.sequence = sequence
+    self.preparing = preparing
+    self.captures = captures
+    self.remotes = remotes
+    self.suspendFallback = suspendFallback
+    self.shutdown = shutdown
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    sequence = try container.decode(UInt64.self, forKey: .sequence)
+    preparing = try container.decode(Bool.self, forKey: .preparing)
+    captures = try container.decode([UInt32].self, forKey: .captures)
+    remotes = try container.decode([UInt32].self, forKey: .remotes)
+    suspendFallback = try container.decodeIfPresent(Bool.self, forKey: .suspendFallback) ?? false
+    shutdown = try container.decode(Bool.self, forKey: .shutdown)
+  }
 
   func validate() throws {
     guard captures.count <= 32, remotes.count <= 32,
@@ -16,6 +37,21 @@ struct DisplayIntent: Codable, Equatable {
       Set(remotes).isSubset(of: Set(captures)) else {
       throw DisplayControlError.invalidIntent
     }
+  }
+}
+
+enum DisplayFallbackPolicy {
+  /// Decides whether the agent should create or keep `OpenDisplay Recovery Desktop`.
+  /// On a headless Mac, holding the fallback across session start or teardown lets it
+  /// survive on a higher unit number and collide with the next session's display (#391).
+  static func shouldHoldFallback(remote: Bool, headed: Bool, hasPhysicalTargets: Bool,
+    hasDisabledPhysical: Bool, preparing: Bool, hasActiveSessionDisplay: Bool,
+    suspendFallback: Bool, stopping: Bool) -> Bool {
+    if stopping { return hasDisabledPhysical }
+    if suspendFallback { return false }
+    if remote { return hasPhysicalTargets || hasDisabledPhysical }
+    if headed { return false }
+    return !preparing && !hasActiveSessionDisplay
   }
 }
 
@@ -179,6 +215,17 @@ final class NativeDisplayBackend {
   func isVirtual(_ id: UInt32) -> Bool {
     guard let info = copyInfo(id)?.takeRetainedValue() as? [String: Any] else { return false }
     return info["kCGDisplayIsVirtualDevice"] as? Bool == true
+  }
+
+  /// WindowServer spawns a headless dummy display (`"unkn"`/`"virt"`) when no physical
+  /// or app-created virtual display is online; it is not a session display.
+  static func isSystemVirtualPlaceholder(vendor: UInt32, model: UInt32) -> Bool {
+    vendor == 0x756e_6b6e && model == 0x7669_7274
+  }
+
+  func isNonPlaceholderVirtual(_ id: UInt32) -> Bool {
+    isVirtual(id) && !Self.isSystemVirtualPlaceholder(
+      vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id))
   }
 
   func change(_ displays: [PhysicalDisplay], enabled: Bool) throws {

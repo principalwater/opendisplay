@@ -173,8 +173,13 @@ final class DisplayAgent {
   private func reconcile() {
     do {
       let online = try backend.online()
+      let physicalOnline = online.compactMap { backend.physical($0) }
+      let headed = !physicalOnline.isEmpty
+      let hasOtherVirtual = online.contains {
+        $0 != fallback?.displayID && backend.isNonPlaceholderVirtual($0)
+      }
       let captures = intent.captures.filter {
-        online.contains($0) && CGDisplayIsActive($0) != 0 && backend.isVirtual($0)
+        online.contains($0) && CGDisplayIsActive($0) != 0 && backend.isNonPlaceholderVirtual($0)
       }
       let now = ProcessInfo.processInfo.systemUptime
       let remote = captureGrace.retainRemote(
@@ -184,18 +189,28 @@ final class DisplayAgent {
         schedule(after: max(deadline - now, 0.01))
       }
       if remote {
-        try createFallback()
-        guard let fallback, CGDisplayIsActive(fallback.displayID) != 0 else {
-          fallbackAttempts += 1
-          guard fallbackAttempts <= 12 else {
-            throw DisplayControlError.configuration(-1)
+        let wantFallback = DisplayFallbackPolicy.shouldHoldFallback(
+          remote: true, headed: headed, hasPhysicalTargets: !physicalOnline.isEmpty,
+          hasDisabledPhysical: !disabled.isEmpty, preparing: intent.preparing,
+          hasActiveSessionDisplay: !captures.isEmpty || hasOtherVirtual,
+          suspendFallback: intent.suspendFallback, stopping: stopping)
+        if wantFallback {
+          try createFallback()
+          guard let fallback, CGDisplayIsActive(fallback.displayID) != 0 else {
+            fallbackAttempts += 1
+            guard fallbackAttempts <= 12 else {
+              throw DisplayControlError.configuration(-1)
+            }
+            schedule(after: 0.25)
+            publish()
+            return
           }
-          schedule(after: 0.25)
-          publish()
-          return
+        } else {
+          fallbackToken = nil
+          fallback = nil
         }
         try keepAwake(true)
-        let targets = online.compactMap { backend.physical($0) }.map { panel in
+        let targets = physicalOnline.map { panel in
           var saved = disabled.first(where: { $0.uuid == panel.uuid })
             ?? baseline.first(where: { $0.uuid == panel.uuid }) ?? panel
           saved.id = panel.id
@@ -230,14 +245,23 @@ final class DisplayAgent {
           disabled = try backend.recover(store)
           if !disabled.isEmpty { schedule(after: Double(restoreAttempts) * 0.5) }
         }
-        let headed = try backend.online().contains { backend.physical($0) != nil }
-        if headed {
+        let onlineAfter = try backend.online()
+        let headedAfter = onlineAfter.contains { backend.physical($0) != nil }
+        let hasOtherVirtualAfter = onlineAfter.contains {
+          $0 != fallback?.displayID && backend.isNonPlaceholderVirtual($0)
+        }
+        let wantFallbackAfter = DisplayFallbackPolicy.shouldHoldFallback(
+          remote: false, headed: headedAfter, hasPhysicalTargets: headedAfter,
+          hasDisabledPhysical: !disabled.isEmpty, preparing: intent.preparing,
+          hasActiveSessionDisplay: !captures.isEmpty || hasOtherVirtualAfter,
+          suspendFallback: intent.suspendFallback, stopping: stopping)
+        if wantFallbackAfter {
+          if !stopping { try createFallback() }
+        } else {
           fallbackToken = nil
           fallback = nil
-        } else if !stopping {
-          try createFallback()
         }
-        try keepAwake(!stopping && (!headed || !captures.isEmpty))
+        try keepAwake(!stopping && (!headedAfter || !captures.isEmpty))
         if !intent.preparing, disabled.isEmpty { baseline.removeAll(); blocked = false }
       }
       publish()

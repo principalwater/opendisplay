@@ -23,6 +23,8 @@ final class DisplaySessionController {
   private var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
   private var restorationWaiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
   private var teardowns: [ObjectIdentifier: Task<Void, Never>] = [:]
+  private(set) var fallbackDisplayID: CGDirectDisplayID?
+  private var fallbackSuspended = false
   private var shuttingDown = false
   private var physicalControlFailed = false
   private var recoveryRestarted = false
@@ -82,6 +84,7 @@ final class DisplaySessionController {
           guard let self, self.process === child else { return }
           self.process = nil
           self.commands = nil
+          self.fallbackDisplayID = nil
           self.responses.removeAll()
           self.finishWaiters(through: UInt64.max)
           guard !self.shuttingDown else { return }
@@ -114,6 +117,7 @@ final class DisplaySessionController {
     }
     sessions[session] = Session(remote: remote)
     start()
+    let priorFallback = fallbackDisplayID
     guard let submitted = send() else { return }
     await withCheckedContinuation { continuation in
       waiters[submitted] = continuation
@@ -126,6 +130,32 @@ final class DisplaySessionController {
         _ = self.send()
       }
     }
+    if remote, let priorFallback, fallbackDisplayID == nil {
+      await DisplayUnits.waitUntilOffline([priorFallback])
+    }
+  }
+
+  /// Temporarily drop the recovery fallback so a clashing session display can
+  /// be recreated on the lowest virtual unit number (#391).
+  func suspendFallbackForRenumbering() async -> CGDirectDisplayID? {
+    let prior = fallbackDisplayID
+    fallbackSuspended = true
+    guard let submitted = send() else { return prior }
+    await withCheckedContinuation { continuation in
+      waiters[submitted] = continuation
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(2))
+        guard let self, let pending = self.waiters.removeValue(forKey: submitted) else { return }
+        pending.resume()
+      }
+    }
+    return prior
+  }
+
+  func resumeFallbackAfterRenumbering() {
+    guard fallbackSuspended else { return }
+    fallbackSuspended = false
+    _ = send()
   }
 
   /// macOS refuses display configuration while a panel sleeps: the session display never settles
@@ -212,6 +242,7 @@ final class DisplaySessionController {
   func shutdown() {
     guard !shuttingDown else { return }
     shuttingDown = true
+    fallbackDisplayID = nil
     sessions.removeAll()
     _ = send()
     try? commands?.close()
@@ -257,6 +288,7 @@ final class DisplaySessionController {
       preparing: entries.contains(where: \.remote),
       captures: entries.compactMap(\.display).sorted(),
       remotes: physicalControlFailed ? [] : entries.filter(\.remote).compactMap(\.display).sorted(),
+      suspendFallback: fallbackSuspended,
       shutdown: shuttingDown)
     do {
       try intent.validate()
@@ -284,6 +316,7 @@ final class DisplaySessionController {
         guard status.sequence <= sequence, status.disabled.count <= 32 else {
           throw DisplayControlError.invalidIntent
         }
+        fallbackDisplayID = status.fallback
         finishWaiters(through: status.sequence)
         if status.disabled.isEmpty { finishRestorationWaiters(through: status.sequence) }
         if let error = status.error {

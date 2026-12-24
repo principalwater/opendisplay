@@ -1148,10 +1148,33 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// goes away, so it is neither released here nor renumbered.
     @MainActor
     private func makeAvoidingUnitClash(_ make: @MainActor () -> VirtualDisplay?) async -> VirtualDisplay? {
-        guard layout == .extend else { return make() }
-        Self.live.add(self)
+        if layout == .extend { Self.live.add(self) }
         var current: VirtualDisplay? = make()
         guard let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) else { return current }
+        // A clash with DisplayAgent's headless recovery fallback (#391) can be
+        // resolved directly by dropping the fallback and recreating this display.
+        if clash.other == DisplaySessionController.shared.fallbackDisplayID {
+            Log.info("virtual display \(id) came up on unit \(clash.unit), already held by "
+                + "recovery fallback \(clash.other) — suspending fallback and recreating (#391)")
+            current?.release()
+            current = nil
+            let suspendedFallback = await DisplaySessionController.shared.suspendFallbackForRenumbering()
+            defer { DisplaySessionController.shared.resumeFallbackAfterRenumbering() }
+            var offlineIDs = [id]
+            if let suspendedFallback { offlineIDs.append(suspendedFallback) }
+            await DisplayUnits.waitUntilOffline(offlineIDs)
+            guard !stopped else { return nil }
+            current = make()
+            if let newID = current?.displayID, let after = await DisplayUnits.clash(for: newID) {
+                Log.info("virtual display \(newID) still shares unit \(after.unit) with display \(after.other) after fallback suspend")
+            }
+            return current
+        }
+        guard layout == .extend else {
+            Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display "
+                + "\(clash.other) — leaving it (remote layout, #391)")
+            return current
+        }
         let held = Self.live.allObjects
             .filter { $0 !== self && !$0.stopped && $0.layout == .extend }
             .compactMap { sender -> (sender: MacSender, unit: UInt32, display: CGDirectDisplayID)? in
@@ -3810,7 +3833,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
         else { return }
         if capturingAnotherDisplay(sampleBuffer) {
-            reattachCaptureToOwnDisplay()
+            if wrongDisplayReattaches == 2 {
+                invalidateCapturePipeline(discardingLastFrame: true)
+                let retired = stream
+                self.stream = nil
+                retired.stopCapture { _ in }
+                handleDisplayLost("capture keeps delivering another display (#391)")
+            } else {
+                reattachCaptureToOwnDisplay()
+            }
             return
         }
 
